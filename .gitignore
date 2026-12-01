@@ -1,0 +1,4 @@
+/bend-nuklear/bin/
+/bend-nuklear/build/
+/bend-nuklear/*.exe
+*.log

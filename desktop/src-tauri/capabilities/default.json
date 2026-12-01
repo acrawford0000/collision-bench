@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Local benchmark window",
+  "windows": ["main"],
+  "permissions": []
+}

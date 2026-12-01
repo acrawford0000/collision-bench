@@ -1,0 +1,92 @@
+BEND COLLISION BENCH
+Windows Nuklear and browser comparison on the RTX 3070
+
+Setup
+-----
+Windows 10 IoT Enterprise x64, build 19045. NVIDIA driver 610.74.
+1920 x 1080 desktop at approximately 144 Hz. Both viewports used 720 x 720
+physical pixels and a 1.35 px minimum body radius. The browser used headed
+Microsoft Edge with hardware WebGL 2 through ANGLE/D3D11. The native window
+used hardware Direct3D 11 with synchronized DXGI presentation.
+
+The two builds ran serially. A separate legacy Bend workload was temporarily
+suspended during the comparison and resumed afterward. Each live run started
+from a clean reset using the same Bend/CUDA scene with 128,000 simulated bodies
+and 20,000 drawn. Runs used a 5 s wall-clock warm-up and a 10 s live sample.
+Source, the resident engine executable and its CUDA image match the browser
+baseline byte for byte.
+
+Live workload
+-------------
+Metric                              Browser             Windows Nuklear
+Completed physics steps/s           844.07              998.57
+Fresh snapshots used/s              143.30              144.00
+Body render FPS                     144.00              144.00
+p95 frame interval (ms)               7.100               7.150
+
+The browser reported 8,435 engine ticks between the measurement boundary
+responses, 1,433 unique fresh revisions and GPU uploads, and 1,440 body
+draws. Native reported 9,986 engine ticks, 1,440 fresh snapshots, and 1,440
+successful body presents. Frame intervals are measured at each application's
+rendering cadence. The measured native live solver rate was 18.3% higher.
+
+One-second consumer stall
+-------------------------
+Metric                              Browser             Windows Nuklear
+Consumer held (ms)                  1006.600            1000.039
+Snapshot requests during hold          0                   0
+Fresh snapshots during hold            0                   0
+Cached body frames                    145                 144
+Solver steps in tick bracket          888                 957
+Tick bracket (ms, approx.)          1022.800            1013.913
+New snapshot after release            yes                 yes
+
+The stall gates actual snapshot delivery and requests while cached poses stay
+visible. The first post-release sample brackets the solver progress. The bracket
+includes the small delay to obtain that reply, so it exceeds the hold duration.
+
+Isolated solver workload
+-----------------------
+Fresh 128,000-body scene, 30 warm-up steps and 600 measured steps.
+
+Metric                              Browser             Windows Nuklear
+Host mean (ms)                      0.525302            0.553405
+Host p50 (ms)                       0.464900            0.528400
+Host p95 (ms)                       0.843300            0.673200
+CUDA event p50 (ms)                 0.397312            0.468992
+CUDA event p95 (ms)                 0.674816            0.610304
+Total measured wall time (ms)       315.181             332.043
+Body updates/s (millions)           243.669             231.295
+Body draws during the run             0                   0
+Snapshot requests during the run      0                   0
+Fresh snapshots after the run         yes                 yes
+
+The final native sample had a 5.35% higher isolated host mean and a lower host
+p95. Native trial host means before the final packaged run ranged from about
+0.517 to 0.596 ms using the same resident engine. The isolated comparison
+represents these samples.
+
+Native pilot and packaged verification
+--------------------------------------
+Before adding the controls, a 480 x 480 native pilot at 128,000/20,000
+presented 546 body frames and used 402 fresh snapshots. While the window
+held its snapshot requests for one second, the solver tick advanced from
+2,108 to 3,029 by the first recovery reply.
+
+The project reviewer independently measured the browser and a fresh extraction
+of the delivered archive. With real pointer input, pause held at tick 1,256 and
+the viewport submitted zero body draws over 550 ms of idle pause. Single-step
+advanced to 1,257. The selected body moved 129.1 pixels toward the drag target,
+then released. Resume advanced the solver. The normal Benchmark button also
+recorded zero body draws and snapshot requests during the isolated run.
+
+Draw Off kept physics running. The reviewer observed 8,879 additional
+solver steps before drawing was re-enabled, and fresh poses returned.
+Sweep ran 4,000, 8,000, 16,000, 32,000, 64,000, 128,000 and 160,000 bodies
+with zero viewport draws and requests in each timed case. The reviewer
+used the native Save dialog and verified all seven rows in the exported CSV.
+
+The native build was rebuilt from source. A separate clean rebuild of the
+resident engine regenerated the bundled SM 8.6 CUDA cache byte for byte.
+Runtime was tested on the RTX 3070 and Windows build listed above.
+
