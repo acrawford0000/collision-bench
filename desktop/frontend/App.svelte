@@ -12,7 +12,6 @@
   const ms = (value: number) => value > 0 ? value.toFixed(value < 1 ? 3 : 2) : '—'
   const maxEntities = 1_000_000
   const minEntities = 100
-  const liveFramePeriod = 1000 / 120
   const statsPeriod = 250
   const valid = (value: number | undefined, min: number, max: number): value is number =>
     typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
@@ -38,7 +37,7 @@
   let abortSweep = $state(false)
   let progress = $state('')
   let bridge = $state<{ median: number; p95: number }>()
-  let metrics = $state({ visible: 0, last: 0, mean: 0, p95: 0, hz: 0, active: 0, contacts: 0, fps: 0, interval: 0 })
+  let metrics = $state({ visible: 0, last: 0, mean: 0, p95: 0, hz: 0, active: 0, contacts: 0, fps: 0, fresh: 0, interval: 0 })
   let rows = $state<Row[]>([])
   let selectedId = $state('')
   const selected = $derived(rows.find((row) => row.id === selectedId) ?? rows[0])
@@ -53,14 +52,20 @@
   let pointerQueue: Pointer[] = []
   let captured: number | undefined
   let latest: Float32Array | undefined
+  let metadata: Float32Array | undefined
+  let revision: number | undefined
+  let sceneGeneration = 0
+  let receivedAt = 0
+  let blendPeriod = 0
   let needsFrame = true
-  let nextPull = -Infinity
+  let nextStats = 0
   let frameChanged = false
   let frameFailed = false
   let resizeWidth: number | undefined
   let periodStart = 0
   let lastDraw = 0
   let draws = 0
+  let snapshots = 0
   const intervals: number[] = []
 
   onMount(() => {
@@ -104,90 +109,129 @@
     raf = 0
     if (!native || busy || disposed) return
     raf = requestAnimationFrame(update)
-    if (document.hidden) return
+    if (document.hidden) { lastDraw = 0; return }
     if (resizeWidth !== undefined) {
       renderer?.resize(resizeWidth)
       resizeWidth = undefined
       frameChanged = true
     }
-    if (now >= nextPull && !frameRequest && !frameFailed && (needsFrame || running)) {
-      const limit = renderLimit
-      const period = limit ? liveFramePeriod : statsPeriod
-      // Retain the cadence on late vsyncs and skip missed intervals without sending a burst.
-      nextPull = (now - nextPull < period ? nextPull : now) + period
+    const limit = renderLimit
+    if (!changing && !frameRequest && !frameFailed &&
+        (needsFrame || running && (limit > 0 || now >= nextStats))) {
+      if (!limit) nextStats = now + statsPeriod
       needsFrame = false
-      frameRequest = native.frame(limit).then((bytes) => {
-        if (limit !== renderLimit) return
-        const frame = new Float32Array(bytes)
-        if (frame.length < headerFloats || frame.length !== headerFloats + frame[2] * strideFloats) {
-          throw new Error('The native backend returned an invalid frame.')
-        }
-        if (frame[9] !== latest?.[9] || frame[2] !== latest?.[2] || !running || metrics.visible === 0) {
-          frameChanged = true
-        }
-        latest = frame
-      }).catch((e) => {
-        frameFailed = true
-        report(e)
-      }).finally(() => { frameRequest = undefined })
+      frameRequest = pull(native, limit)
     }
-    if (frameChanged) {
-      renderer?.draw(renderLimit ? latest : undefined)
+    if (frameChanged || running && !changing && limit > 0 && latest?.[2]) {
+      const blend = running && captured === undefined && blendPeriod > 0
+        ? Math.min(1, Math.max(0, (now - receivedAt) / blendPeriod)) : 1
+      renderer?.draw(limit ? latest : undefined, blend)
       frameChanged = false
-      if (renderLimit && latest?.[2]) {
-        if (lastDraw && now - lastDraw < 1000) intervals.push(now - lastDraw)
+      if (running && !changing && limit && latest?.[2]) {
+        if (lastDraw) intervals.push(now - lastDraw)
         lastDraw = now
         draws++
       }
     }
-    if (latest && now - periodStart >= 500) {
+    if (metadata && now - periodStart >= 500) {
       const elapsed = now - periodStart
       const sorted = intervals.sort((a, b) => a - b)
       metrics = {
-        visible: latest[2], last: latest[3], mean: latest[4], p95: latest[5], hz: latest[6],
-        active: latest[7], contacts: latest[8], fps: elapsed > 0 ? draws * 1000 / elapsed : 0,
-        interval: sorted[Math.ceil(sorted.length * 0.95) - 1] ?? 0,
+        visible: metadata[2], last: metadata[3], mean: metadata[4], p95: metadata[5], hz: metadata[6],
+        active: metadata[7], contacts: metadata[8], fps: draws * 1000 / elapsed,
+        fresh: snapshots * 1000 / elapsed, interval: sorted[Math.ceil(sorted.length * 0.95) - 1] ?? 0,
       }
       periodStart = now
-      draws = 0
-      intervals.length = 0
+      draws = snapshots = intervals.length = 0
     }
+  }
+
+  async function pull(adapter: Native, limit: number) {
+    const generation = sceneGeneration
+    try {
+      const bytes = await adapter.frame(limit, revision)
+      if (generation !== sceneGeneration || disposed) return
+      const frame = new Float32Array(bytes)
+      const shown = frame[2]
+      const version = frame.length >= headerFloats ? new DataView(bytes).getUint32(10 * 4, true) : undefined
+      const hasPoses = frame.length > headerFloats
+      if (frame.length < headerFloats || !valid(shown, 0, limit) ||
+          (hasPoses ? !shown || frame.length !== headerFloats + shown * strideFloats : shown > 0 && version !== revision)) {
+        throw new Error('The native backend returned an invalid frame.')
+      }
+      metadata = frame
+      if (!hasPoses) return
+      const now = performance.now()
+      const sameScene = latest && frame[0] === latest[0] && frame[1] === latest[1] &&
+        frame[2] === latest[2] && frame[9] > latest[9] && receivedAt > 0
+      const spacing = Math.max(1, Math.min(80, now - receivedAt))
+      blendPeriod = sameScene ? (blendPeriod ? blendPeriod * 0.75 + spacing * 0.25 : spacing) : 0
+      receivedAt = now
+      latest = frame
+      revision = version
+      frameChanged = true
+      snapshots++
+    } catch (e) {
+      if (generation === sceneGeneration && !disposed) {
+        frameFailed = true
+        report(e)
+      }
+    } finally { frameRequest = undefined }
   }
 
   async function configure(next: number, active: boolean, reset = false, workers = workerLimit) {
     if (!native || changing || busy) return
     changing = true
+    sceneGeneration++
+    captured = undefined
+    pointerQueue = []
     error = ''
     try {
+      await Promise.all([frameRequest, pointerRequest])
+      const discard = reset || next !== entities
       await native.configure({ entities: next, running: active, reset, workers })
       entities = next
       target = next
       running = active
       workerLimit = workers
-      refresh()
+      refresh(discard)
     } catch (e) { report(e) }
     finally { changing = false }
   }
 
-  function refresh() {
+  function refresh(discard = false) {
+    sceneGeneration++
+    if (discard) {
+      latest = metadata = undefined
+      revision = undefined
+    }
     frameFailed = false
     frameChanged = true
     needsFrame = true
-    nextPull = -Infinity
+    receivedAt = blendPeriod = lastDraw = 0
+    nextStats = 0
     if (!raf && !busy && !disposed) raf = requestAnimationFrame(update)
   }
 
   function setRenderLimit(event: Event) {
+    if (captured !== undefined) {
+      captured = undefined
+      pointerQueue.push({ kind: 2, x: 0, y: 0, slop: 0, limit: renderLimit })
+      flushPointer()
+    }
     renderLimit = Number((event.currentTarget as HTMLSelectElement).value)
-    refresh()
+    refresh(true)
   }
 
   async function oneStep() {
-    if (!native || busy || changing) return
+    if (!native || busy || changing || running) return
+    changing = true
     try {
+      await Promise.all([frameRequest, pointerRequest])
       await native.step()
       refresh()
     } catch (e) { report(e) }
+    finally { changing = false }
   }
 
   function pointer(event: PointerEvent, kind: 0 | 1 | 2) {
@@ -258,7 +302,7 @@
       catch (e) { report(e) }
       busy = progress = ''
       periodStart = performance.now()
-      lastDraw = draws = intervals.length = 0
+      lastDraw = draws = snapshots = intervals.length = 0
       refresh()
     }
   }
@@ -325,7 +369,7 @@
 <main>
   <div class="metrics" aria-label="Live metrics">
     <div><span>Entities</span><strong data-testid="entity-count">{count(entities)}</strong><small>{renderLimit ? `${count(metrics.visible)} drawn` : 'Rendering off'}</small></div>
-    <div><span>Render FPS</span><strong data-testid="render-fps">{busy || !running || !renderLimit || !metrics.fps ? '—' : metrics.fps.toFixed(0)}<em>fps</em></strong><small>{renderKind || 'Webview renderer'}</small></div>
+    <div><span>Render FPS</span><strong data-testid="render-fps">{busy || !running || !renderLimit || !metrics.fps ? '—' : metrics.fps.toFixed(0)}<em>fps</em></strong><small>{renderKind || 'Webview renderer'}{!busy && running && renderLimit && metrics.fresh ? ' · ' + metrics.fresh.toFixed(0) + ' fresh poses/s' : ''}</small></div>
     <div><span>Frame time</span><strong>{busy || !running || !renderLimit ? '—' : ms(metrics.interval)}<em>ms</em></strong><small>Render interval · P95</small></div>
     <div><span>Physics step</span><strong data-testid="native-step">{busy ? '—' : ms(metrics.last)}<em>ms</em></strong><small>{metrics.p95 > 0 && !busy ? `P95 ${ms(metrics.p95)} · Mean ${ms(metrics.mean)} ms` : 'Native solver'}</small></div>
     <div><span>Physics rate</span><strong>{busy || !running || !metrics.hz ? '—' : metrics.hz.toFixed(0)}<em>Hz</em></strong><small>{metrics.active ? `${metrics.active} active workers` : '120 Hz target'}</small></div>

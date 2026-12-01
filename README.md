@@ -8,9 +8,9 @@ Get the three x64 builds from the [latest release](https://github.com/acrawford0
 
 | Build | Executable | Windows requirements |
 | --- | --- | --- |
-| Go / Wails | **CollisionBench-Wails.exe** | Microsoft Edge WebView2 Runtime |
-| Rust / Tauri | **CollisionBench-Tauri.exe** | Microsoft Edge WebView2 Runtime |
-| Bend / CUDA with Nuklear | **Bend-Nuklear.exe** | NVIDIA driver and hardware Direct3D 11. The included CUDA image was tested on the RTX 3070. |
+| [Go / Wails](https://github.com/acrawford0000/collision-bench/releases/latest/download/CollisionBench-Go-Wails-Windows-x64.zip) | **CollisionBench-Wails.exe** | Microsoft Edge WebView2 Runtime |
+| [Rust / Tauri](https://github.com/acrawford0000/collision-bench/releases/latest/download/CollisionBench-Rust-Tauri-Windows-x64.zip) | **CollisionBench-Tauri.exe** | Microsoft Edge WebView2 Runtime |
+| [Bend / CUDA with Nuklear](https://github.com/acrawford0000/collision-bench/releases/latest/download/CollisionBench-Bend-Nuklear-Windows-x64.zip) | **Bend-Nuklear.exe** | NVIDIA driver and hardware Direct3D 11. The included CUDA image was tested on the RTX 3070. |
 
 Keep the Nuklear archive's **bin** directory beside its executable. Details for rebuilding the CUDA image on other architectures are in the [Bend/Nuklear instructions](bend-nuklear/README.md).
 

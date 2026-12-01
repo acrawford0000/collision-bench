@@ -47,7 +47,17 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid frame limit", http.StatusBadRequest)
 		return
 	}
-	frame := s.live.Frame(limit)
+	var after *uint32
+	if raw := r.URL.Query().Get("after"); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			http.Error(w, "invalid frame revision", http.StatusBadRequest)
+			return
+		}
+		revision := uint32(parsed)
+		after = &revision
+	}
+	frame := s.live.Frame(limit, after)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.Itoa(len(frame)))

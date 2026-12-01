@@ -1,6 +1,6 @@
 [package]
 name = "collision-bench-tauri"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 default-run = "collision-bench-tauri"
 build = "build.rs"

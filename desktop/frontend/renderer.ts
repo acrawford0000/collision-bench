@@ -6,6 +6,9 @@ const vertexSource = `#version 300 es
   layout(location=1) in float aRadius;
   layout(location=2) in vec2 aAxis;
   layout(location=3) in float aShape;
+  layout(location=4) in vec2 aPreviousPosition;
+  layout(location=5) in vec2 aPreviousAxis;
+  uniform float uBlend;
   uniform float uWorld;
   uniform float uPixels;
   uniform float uDpr;
@@ -15,12 +18,14 @@ const vertexSource = `#version 300 es
   flat out float vRadius;
   flat out float vSize;
   void main() {
-    gl_Position = vec4(2.0 * aPosition.x / uWorld - 1.0, 1.0 - 2.0 * aPosition.y / uWorld, 0.0, 1.0);
+    vec2 position = mix(aPreviousPosition, aPosition, uBlend);
+    gl_Position = vec4(2.0 * position.x / uWorld - 1.0, 1.0 - 2.0 * position.y / uWorld, 0.0, 1.0);
     vRadius = min(max(aRadius * uPixels / uWorld, 1.35 * uDpr), uMaxPoint * 0.5 - 1.5);
     vSize = ceil((vRadius + 1.25) * 2.0);
     gl_PointSize = vSize;
     vShape = int(aShape);
-    vAxis = aAxis;
+    vec2 axis = mix(aPreviousAxis, aAxis, uBlend);
+    vAxis = dot(axis, axis) > 0.002 ? normalize(axis) : aAxis;
   }`
 
 const fragmentSource = `#version 300 es
@@ -58,7 +63,7 @@ const fragmentSource = `#version 300 es
 export type Renderer = {
   kind: string
   resize: (cssPx: number) => void
-  draw: (frame: Float32Array | undefined) => void
+  draw: (frame: Float32Array | undefined, blend: number) => void
   destroy: () => void
 }
 
@@ -75,17 +80,26 @@ export function createRenderer(canvas: HTMLCanvasElement): Renderer {
   gl.deleteShader(fragment)
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? 'WebGL link failed.')
 
-  const data = gl.createBuffer()
-  const vao = gl.createVertexArray()
-  gl.bindVertexArray(vao)
-  gl.bindBuffer(gl.ARRAY_BUFFER, data)
+  const buffers = [gl.createBuffer(), gl.createBuffer()]
   const bytes = strideFloats * Float32Array.BYTES_PER_ELEMENT
-  for (const [location, size, offset] of [[0, 2, 0], [1, 1, 8], [2, 2, 12], [3, 1, 20]]) {
-    gl.enableVertexAttribArray(location)
-    gl.vertexAttribPointer(location, size, gl.FLOAT, false, bytes, offset)
-  }
+  const vaos = buffers.map((buffer, index) => {
+    const vao = gl.createVertexArray()
+    gl.bindVertexArray(vao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+    for (const [location, size, offset] of [[0, 2, 0], [1, 1, 8], [2, 2, 12], [3, 1, 20]]) {
+      gl.enableVertexAttribArray(location)
+      gl.vertexAttribPointer(location, size, gl.FLOAT, false, bytes, offset)
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers[index ^ 1])
+    for (const [location, offset] of [[4, 0], [5, 12]]) {
+      gl.enableVertexAttribArray(location)
+      gl.vertexAttribPointer(location, 2, gl.FLOAT, false, bytes, offset)
+    }
+    return vao
+  })
   gl.useProgram(program)
   const world = gl.getUniformLocation(program, 'uWorld')
+  const blendUniform = gl.getUniformLocation(program, 'uBlend')
   const pixels = gl.getUniformLocation(program, 'uPixels')
   const dprUniform = gl.getUniformLocation(program, 'uDpr')
   const maximum = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1] as number
@@ -93,6 +107,9 @@ export function createRenderer(canvas: HTMLCanvasElement): Renderer {
   gl.enable(gl.BLEND)
   gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
   let capacity = 0
+  let uploaded: Float32Array | undefined
+  let slot = 0
+  let canBlend = false
 
   return {
     kind: 'WebGL 2',
@@ -107,24 +124,44 @@ export function createRenderer(canvas: HTMLCanvasElement): Renderer {
       gl.uniform1f(pixels, side)
       gl.uniform1f(dprUniform, dpr)
     },
-    draw(frame) {
+    draw(frame, blend) {
       gl.clear(gl.COLOR_BUFFER_BIT)
-      if (!frame?.[2]) return
-      const payload = frame.subarray(headerFloats)
-      if (capacity < payload.byteLength) {
-        capacity = 2 ** Math.ceil(Math.log2(payload.byteLength))
-        gl.bufferData(gl.ARRAY_BUFFER, capacity, gl.DYNAMIC_DRAW)
+      if (!frame?.[2]) {
+        uploaded = undefined
+        return
       }
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, payload)
-      gl.uniform1f(world, frame[0])
+      if (frame !== uploaded) {
+        canBlend = compatible(uploaded, frame)
+        const needed = frame[2] * bytes
+        if (capacity < needed) {
+          capacity = 2 ** Math.ceil(Math.log2(needed))
+          for (const buffer of buffers) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+            gl.bufferData(gl.ARRAY_BUFFER, capacity, gl.DYNAMIC_DRAW)
+          }
+          canBlend = false
+        }
+        slot ^= 1
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffers[slot])
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, frame, headerFloats)
+        gl.uniform1f(world, frame[0])
+        uploaded = frame
+      }
+      gl.bindVertexArray(vaos[slot])
+      gl.uniform1f(blendUniform, canBlend ? blend : 1)
       gl.drawArrays(gl.POINTS, 0, frame[2])
     },
     destroy() {
-      gl.deleteVertexArray(vao)
-      gl.deleteBuffer(data)
+      for (const vao of vaos) gl.deleteVertexArray(vao)
+      for (const buffer of buffers) gl.deleteBuffer(buffer)
       gl.deleteProgram(program)
     },
   }
+}
+
+function compatible(previous: Float32Array | undefined, current: Float32Array): previous is Float32Array {
+  return !!previous && previous[0] === current[0] && previous[1] === current[1] &&
+    previous[2] === current[2] && previous[9] < current[9]
 }
 
 function compile(gl: WebGL2RenderingContext, type: number, text: string) {
@@ -142,18 +179,32 @@ function createCanvasRenderer(canvas: HTMLCanvasElement): Renderer {
   if (!ctx) throw new Error('The webview has no usable canvas renderer.')
   const colors = ['#62d9ad', '#a89efa', '#f4b36a', '#fff9d4']
   const arc = 2 * Math.PI
+  let current: Float32Array | undefined
+  let previous: Float32Array | undefined
   return {
     kind: 'Canvas 2D',
     resize(cssPx) {
       canvas.width = canvas.height = Math.max(1, Math.round(cssPx))
     },
-    draw(frame) {
+    draw(frame, blend) {
       ctx.clearRect(0, 0, canvas.width, canvas.height)
+      if (frame !== current) {
+        previous = frame && compatible(current, frame) ? current : undefined
+        current = frame
+      }
       if (!frame?.[2]) return
       const scale = canvas.width / frame[0]
       for (let i = headerFloats; i < frame.length; i += strideFloats) {
-        const [x, y, r, c, s, type] = frame.subarray(i, i + strideFloats)
-        const size = Math.max(r * scale, 1.35)
+        let x = frame[i], y = frame[i + 1], c = frame[i + 3], s = frame[i + 4]
+        const type = frame[i + 5], size = Math.max(frame[i + 2] * scale, 1.35)
+        if (previous && blend < 1) {
+          x = previous[i] + (x - previous[i]) * blend
+          y = previous[i + 1] + (y - previous[i + 1]) * blend
+          const axisX = previous[i + 3] + (c - previous[i + 3]) * blend
+          const axisY = previous[i + 4] + (s - previous[i + 4]) * blend
+          const length = Math.hypot(axisX, axisY)
+          if (length > 0.045) { c = axisX / length; s = axisY / length }
+        }
         ctx.setTransform(c * size, s * size, -s * size, c * size, x * scale, y * scale)
         ctx.fillStyle = colors[Math.min(type, 3)]
         ctx.beginPath()

@@ -45,8 +45,15 @@ async fn run(live: State<'_, Live>, config: Config) -> Result<ResultRow, String>
 }
 
 #[tauri::command]
-async fn frame(live: State<'_, Live>, limit: usize) -> Result<tauri::ipc::Response, String> {
-    background(live, move |l| l.frame(limit).map(tauri::ipc::Response::new)).await
+async fn frame(
+    live: State<'_, Live>,
+    limit: usize,
+    after: Option<u32>,
+) -> Result<tauri::ipc::Response, String> {
+    background(live, move |l| {
+        l.frame(limit, after).map(tauri::ipc::Response::new)
+    })
+    .await
 }
 
 fn main() {

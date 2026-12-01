@@ -10,7 +10,7 @@ Two desktop apps run the same Svelte interface and the same synthetic 2D rigid-b
 4. Set the worker limit. Set **Draw limit** to control the number of bodies sent for display or turn it off. Every simulated body still participates in collisions, including bodies outside the visible sample.
 5. Use **Benchmark** for the current count or **Sweep ×2** to double the count up to the ceiling. Run the other app with matching settings, export JSON, and import it into either app. Selecting a result shows the latest matching run from the other backend. CSV contains all exported measurements.
 
-Run one desktop app at a time for recorded comparisons. The live engine targets 120 fixed physics steps per second. If the solver exceeds its budget, the scene advances more slowly. Render FPS counts new frames actually drawn and render frame time is the P95 interval between those draws. Physics step reports elapsed native time per step and a rolling P95. Physics rate reports completed native steps per second.
+Run one desktop app at a time for recorded comparisons. The live engine targets 120 fixed physics steps per second. If the solver exceeds its budget, the scene advances more slowly. Render FPS counts body frames drawn on the display cadence and render frame time is the P95 interval between those draws. Physics step reports elapsed native time per step and a rolling P95. Physics rate reports completed native steps per second.
 
 ## What is measured
 
@@ -21,7 +21,9 @@ Run one desktop app at a time for recorded comparisons. The live engine targets 
 - Candidate counts count directed narrow-phase work at the grid boundary, including candidates rejected by the bounding-radius test. The pair contact count divides directed contacts by two. Each result contains a fingerprint of the final positions, orientations, and velocities. The comparison checks the fingerprint and both counters.
 - This is a synthetic single-pass impulse solver for throughput experiments. It uses discrete time steps and an approximate single-point contact for polygon pairs.
 
-The live view uses a single WebGL 2 draw call per snapshot and capped packed binary packets. It schedules up to 120 snapshot requests per second against display refresh, with one request in flight. Wails serves snapshots through its in-process asset route. Tauri returns a raw IPC response. Controls and benchmark requests use ordinary desktop bindings in both apps.
+While the live viewport is visible, the shared renderer draws one WebGL 2 batch per browser animation frame and interpolates between the latest two compatible poses. Each fresh pose packet is uploaded once. Fresh poses per second measure new snapshots separately from render FPS and physics rate.
+
+The viewport has one asynchronous snapshot request in flight. Native sends a small metrics header when the pose revision has already been consumed. Draw Off polls metrics at a low rate without packing poses. Wails serves snapshots through its in-process asset route, and Tauri returns raw IPC bytes. Isolated benchmarks suspend viewport draws and frame requests until the live scene resumes.
 
 ## Build on Windows
 

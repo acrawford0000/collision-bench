@@ -43,6 +43,7 @@ struct Scene {
     p95: f32,
     rate: f32,
     contacts: u64,
+    revision: u32,
     rate_start: Instant,
     rate_steps: usize,
     sample_count: usize,
@@ -63,6 +64,7 @@ impl Live {
             p95: 0.0,
             rate: 0.0,
             contacts: 0,
+            revision: 0,
             rate_start: Instant::now(),
             rate_steps: 0,
             sample_count: 0,
@@ -102,6 +104,7 @@ impl Live {
             }
             scene.bench = true;
             scene.world.held = None;
+            scene.change_revision();
         }
         let result = measure(config);
         let mut scene = self.lock()?;
@@ -134,6 +137,7 @@ impl Live {
         }
         scene.running = c.running;
         scene.world.held = None;
+        scene.change_revision();
         scene.reset_timers();
         Ok(())
     }
@@ -157,7 +161,10 @@ impl Live {
             clamp(p.y, -0.1, 1.1) * w.size,
         );
         match p.kind {
-            0 => w.grab(target, clamp(p.slop, 0.0, 0.035) * w.size, p.limit),
+            0 => {
+                w.grab(target, clamp(p.slop, 0.0, 0.035) * w.size, p.limit);
+                scene.change_revision();
+            }
             1 => {
                 if let Some(held) = &mut w.held {
                     held.target = target;
@@ -166,18 +173,26 @@ impl Live {
                     }
                 }
             }
-            2 => w.held = None,
+            2 => {
+                w.held = None;
+                scene.change_revision();
+            }
             _ => {}
         }
         Ok(())
     }
 
-    pub fn frame(&self, limit: usize) -> Result<Vec<u8>, String> {
+    pub fn frame(&self, limit: usize, after: Option<u32>) -> Result<Vec<u8>, String> {
         let scene = self.lock()?;
         let w = &scene.world;
         let n = w.bodies.len();
         let visible = n.min(MAX_VISIBLE).min(limit);
-        let mut bytes = Vec::with_capacity((FRAME_HEADER + visible * FRAME_STRIDE) * 4);
+        let poses = if after == Some(scene.revision) {
+            0
+        } else {
+            visible
+        };
+        let mut bytes = Vec::with_capacity((FRAME_HEADER + poses * FRAME_STRIDE) * 4);
         for value in [
             w.size,
             n as f32,
@@ -189,12 +204,12 @@ impl Live {
             scene.workers as f32,
             scene.contacts as f32,
             w.tick as f32,
-            0.0,
-            0.0,
         ] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        for slot in 0..visible {
+        bytes.extend_from_slice(&scene.revision.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        for slot in 0..poses {
             let i = slot * n / visible;
             let (p, b) = (w.current.poses[i], w.bodies[i]);
             let kind = if w.held.as_ref().is_some_and(|drag| drag.index == i) {
@@ -211,6 +226,10 @@ impl Live {
 }
 
 impl Scene {
+    fn change_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn reset_timers(&mut self) {
         self.sample_count = 0;
         self.rate_steps = 0;
@@ -220,6 +239,7 @@ impl Scene {
     }
 
     fn step(&mut self) {
+        self.change_revision();
         let begin = Instant::now();
         self.world.apply_drag();
         self.world.build_grid();
@@ -293,5 +313,41 @@ impl World {
         );
         m.v = m.v.add(accel.mul(DT));
         m.spin += arm.cross(accel) * (b.inverse_inertia / b.inverse_mass) * (DT * 0.4);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_revision_skips_unchanged_poses() {
+        let live = Live::start().unwrap();
+        let config = || SceneConfig {
+            entities: 100,
+            workers: 1,
+            running: false,
+            reset: true,
+        };
+        live.configure(config()).unwrap();
+        let check = |frame: Vec<u8>, poses, tick| {
+            assert_eq!(frame.len(), (FRAME_HEADER + poses * FRAME_STRIDE) * 4);
+            assert_eq!(f32::from_le_bytes(frame[8..12].try_into().unwrap()), 100.0);
+            assert_eq!(f32::from_le_bytes(frame[36..40].try_into().unwrap()), tick);
+            u32::from_le_bytes(frame[40..44].try_into().unwrap())
+        };
+        let initial = check(live.frame(100, None).unwrap(), 100, 0.0);
+        assert_eq!(
+            check(live.frame(100, Some(initial)).unwrap(), 0, 0.0),
+            initial
+        );
+        live.single_step().unwrap();
+        let stepped = check(live.frame(100, Some(initial)).unwrap(), 100, 1.0);
+        assert_ne!(stepped, initial);
+        live.configure(config()).unwrap();
+        assert_ne!(
+            check(live.frame(100, Some(stepped)).unwrap(), 100, 0.0),
+            stepped
+        );
     }
 }

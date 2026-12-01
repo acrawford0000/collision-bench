@@ -22,7 +22,7 @@ export type Result = Info & {
 export type Native = {
   info(): Promise<Info>
   configure(config: SceneConfig): Promise<void>
-  frame(limit: number): Promise<ArrayBuffer>
+  frame(limit: number, after?: number): Promise<ArrayBuffer>
   pointer(event: Pointer): Promise<void>
   step(): Promise<void>
   run(config: Config): Promise<Result>
@@ -34,7 +34,7 @@ export async function connect(): Promise<Native> {
     return {
       info: () => invoke('info'),
       configure: (config) => invoke('configure', { config }),
-      frame: (limit) => invoke('frame', { limit }),
+      frame: (limit, after) => invoke('frame', { limit, after }),
       pointer: (event) => invoke('pointer', { event }),
       step: () => invoke('step'),
       run: (config) => invoke('run', { config }),
@@ -50,8 +50,10 @@ export async function connect(): Promise<Native> {
   return {
     info: () => Call.ByName(service + 'Info'),
     configure: (config) => Call.ByName(service + 'Configure', config),
-    frame: async (limit) => {
-      const response = await fetch(`/collision-frame/current?limit=${limit}`, { cache: 'no-store' })
+    frame: async (limit, after) => {
+      const params = new URLSearchParams({ limit: String(limit) })
+      if (after !== undefined) params.set('after', String(after))
+      const response = await fetch(`/collision-frame/current?${params}`, { cache: 'no-store' })
       if (!response.ok) throw new Error(`Native frame request failed (${response.status}).`)
       return response.arrayBuffer()
     },

@@ -43,6 +43,7 @@ type Live struct {
 	mean, p95   float32
 	rate        float32
 	contacts    uint64
+	revision    uint32
 	rateStart   time.Duration
 	rateSteps   int
 	sampleCount int
@@ -91,6 +92,7 @@ func (l *Live) Benchmark(config Config) (Result, error) {
 	}
 	l.bench = true
 	l.world.held.index = -1
+	l.revision++
 	l.mu.Unlock()
 	defer func() {
 		l.mu.Lock()
@@ -130,6 +132,7 @@ func (l *Live) Configure(c SceneConfig) error {
 	}
 	l.running = c.Running
 	l.world.held.index = -1
+	l.revision++
 	l.resetTimers()
 	return nil
 }
@@ -143,6 +146,7 @@ func (l *Live) SingleStep() {
 }
 
 func (l *Live) step() {
+	l.revision++
 	begin := monotonic()
 	w := l.world
 	w.applyDrag()
@@ -182,6 +186,7 @@ func (l *Live) Pointer(p Pointer) {
 	target := vec{clamp(p.X, -0.1, 1.1) * w.size, clamp(p.Y, -0.1, 1.1) * w.size}
 	switch p.Kind {
 	case 0:
+		l.revision++
 		w.grab(target, clamp(p.Slop, 0, 0.035)*w.size, p.Limit)
 	case 1:
 		w.held.target = target
@@ -189,6 +194,7 @@ func (l *Live) Pointer(p Pointer) {
 			l.step()
 		}
 	case 2:
+		l.revision++
 		w.held.index = -1
 	}
 }
@@ -243,20 +249,25 @@ func (w *world) applyDrag() {
 	m.spin += arm.cross(accel) * (b.inverseInertia / b.inverseMass) * (dt * 0.4)
 }
 
-func (l *Live) Frame(limit int) []byte {
+func (l *Live) Frame(limit int, after *uint32) []byte {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	w := l.world
 	n := len(w.bodies)
 	visible := min(n, maxVisible, max(0, limit))
-	frame := make([]byte, (frameHeader+visible*frameStride)*4)
+	poses := visible
+	if after != nil && *after == l.revision {
+		poses = 0
+	}
+	frame := make([]byte, (frameHeader+poses*frameStride)*4)
 	write := func(i int, v float32) { binary.LittleEndian.PutUint32(frame[i*4:], math.Float32bits(v)) }
 	values := [...]float32{w.size, float32(n), float32(visible), float32(milliseconds(l.last)),
 		l.mean, l.p95, l.rate, float32(l.workers), float32(l.contacts), float32(w.tick)}
 	for i, value := range values {
 		write(i, value)
 	}
-	for slot := range visible {
+	binary.LittleEndian.PutUint32(frame[10*4:], l.revision)
+	for slot := range poses {
 		i := slot * n / visible
 		p, b := w.current.poses[i], w.bodies[i]
 		kind := b.kind
