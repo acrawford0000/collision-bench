@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 const STARTING_ENTITIES: usize = 4000;
 const FRAME_HEADER: usize = 12;
 const FRAME_STRIDE: usize = 6;
+const FRAME_TICK: usize = 9;
+const FRAME_REVISION: usize = 10;
+const FRAME_VERSION: usize = 11;
+const INTEGER_TICK_VERSION: u32 = 1;
 const MAX_VISIBLE: usize = 20_000;
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 120);
 
@@ -21,15 +25,41 @@ pub struct SceneConfig {
 
 #[derive(Deserialize)]
 pub struct Pointer {
-    kind: u32,
+    kind: PointerKind,
     x: f32,
     y: f32,
     slop: f32,
     limit: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(try_from = "u32")]
+enum PointerKind {
+    Down,
+    Move,
+    Up,
+}
+
+impl TryFrom<u32> for PointerKind {
+    type Error = &'static str;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Down),
+            1 => Ok(Self::Move),
+            2 => Ok(Self::Up),
+            _ => Err("invalid pointer kind"),
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct Live(Arc<Mutex<Scene>>);
+pub struct Live(Arc<LiveState>);
+
+struct LiveState {
+    scene: Mutex<Scene>,
+    frame_poses: Mutex<Vec<[f32; FRAME_STRIDE]>>,
+}
 
 struct Scene {
     world: World,
@@ -52,7 +82,7 @@ struct Scene {
 impl Live {
     pub fn start() -> Result<Self, String> {
         let workers = active_workers(STARTING_ENTITIES, Config::default().workers);
-        let live = Self(Arc::new(Mutex::new(Scene {
+        let scene = Scene {
             world: World::new(STARTING_ENTITIES),
             pool: pool(workers)?,
             workers,
@@ -68,7 +98,11 @@ impl Live {
             rate_start: Instant::now(),
             rate_steps: 0,
             sample_count: 0,
-        })));
+        };
+        let live = Self(Arc::new(LiveState {
+            scene: Mutex::new(scene),
+            frame_poses: Mutex::new(Vec::new()),
+        }));
         let weak = Arc::downgrade(&live.0);
         std::thread::Builder::new()
             .name("collision-live".into())
@@ -78,7 +112,9 @@ impl Live {
                     std::thread::sleep(next.saturating_duration_since(Instant::now()));
                     let Some(scene) = weak.upgrade() else { break };
                     {
-                        let Ok(mut scene) = scene.lock() else { break };
+                        let Ok(mut scene) = scene.scene.lock() else {
+                            break;
+                        };
                         if scene.running && !scene.bench {
                             scene.step();
                         }
@@ -92,6 +128,7 @@ impl Live {
 
     fn lock(&self) -> Result<MutexGuard<'_, Scene>, String> {
         self.0
+            .scene
             .lock()
             .map_err(|_| "live simulation stopped".to_string())
     }
@@ -132,8 +169,10 @@ impl Live {
         }
         if c.reset {
             scene.world = World::new(c.entities);
+            scene.contacts = 0;
         } else if c.entities != scene.world.bodies.len() {
             scene.world.resize(c.entities);
+            scene.contacts = 0;
         }
         scene.running = c.running;
         scene.world.held = None;
@@ -161,11 +200,11 @@ impl Live {
             clamp(p.y, -0.1, 1.1) * w.size,
         );
         match p.kind {
-            0 => {
+            PointerKind::Down => {
                 w.grab(target, clamp(p.slop, 0.0, 0.035) * w.size, p.limit);
                 scene.change_revision();
             }
-            1 => {
+            PointerKind::Move => {
                 if let Some(held) = &mut w.held {
                     held.target = target;
                     if !scene.running {
@@ -173,51 +212,73 @@ impl Live {
                     }
                 }
             }
-            2 => {
+            PointerKind::Up => {
                 w.held = None;
                 scene.change_revision();
             }
-            _ => {}
         }
         Ok(())
     }
 
     pub fn frame(&self, limit: usize, after: Option<u32>) -> Result<Vec<u8>, String> {
-        let scene = self.lock()?;
-        let w = &scene.world;
-        let n = w.bodies.len();
-        let visible = n.min(MAX_VISIBLE).min(limit);
-        let poses = if after == Some(scene.revision) {
-            0
-        } else {
-            visible
+        let limit = limit.min(MAX_VISIBLE);
+        let mut poses = self
+            .0
+            .frame_poses
+            .lock()
+            .map_err(|_| "frame capture stopped")?;
+        poses.clear();
+        poses.reserve(limit);
+        let header = {
+            let scene = self.lock()?;
+            let w = &scene.world;
+            let n = w.bodies.len();
+            let visible = n.min(limit);
+            let mut header = [
+                w.size,
+                n as f32,
+                visible as f32,
+                milliseconds(scene.last) as f32,
+                scene.mean,
+                scene.p95,
+                scene.rate,
+                scene.workers as f32,
+                scene.contacts as f32,
+                0.0,
+                0.0,
+                0.0,
+            ]
+            .map(f32::to_bits);
+            header[FRAME_TICK] = w.tick;
+            header[FRAME_REVISION] = scene.revision;
+            header[FRAME_VERSION] = INTEGER_TICK_VERSION;
+            if visible != 0 && after != Some(scene.revision) {
+                let held = w.held.as_ref().map(|drag| drag.index);
+                // Advance by n / visible, carrying the remainder to match grab's sampling.
+                let (stride, remainder) = (n / visible, n % visible);
+                let (mut index, mut carry) = (0, 0);
+                for _ in 0..visible {
+                    let (p, b) = (w.current.poses[index], w.bodies[index]);
+                    let kind = b.kind + 3 * u32::from(held == Some(index));
+                    poses.push([p.p.x, p.p.y, b.radius, p.axis.x, p.axis.y, kind as f32]);
+                    index += stride;
+                    carry += remainder;
+                    if carry >= visible {
+                        index += 1;
+                        carry -= visible;
+                    }
+                }
+            }
+            drop(scene);
+            header
         };
-        let mut bytes = Vec::with_capacity((FRAME_HEADER + poses * FRAME_STRIDE) * 4);
-        for value in [
-            w.size,
-            n as f32,
-            visible as f32,
-            milliseconds(scene.last) as f32,
-            scene.mean,
-            scene.p95,
-            scene.rate,
-            scene.workers as f32,
-            scene.contacts as f32,
-            w.tick as f32,
-        ] {
-            bytes.extend_from_slice(&value.to_le_bytes());
+
+        let mut bytes = Vec::with_capacity((FRAME_HEADER + poses.len() * FRAME_STRIDE) * 4);
+        for word in header {
+            bytes.extend_from_slice(&word.to_le_bytes());
         }
-        bytes.extend_from_slice(&scene.revision.to_le_bytes());
-        bytes.extend_from_slice(&0_u32.to_le_bytes());
-        for slot in 0..poses {
-            let i = slot * n / visible;
-            let (p, b) = (w.current.poses[i], w.bodies[i]);
-            let kind = if w.held.as_ref().is_some_and(|drag| drag.index == i) {
-                b.kind + 3
-            } else {
-                b.kind
-            };
-            for value in [p.p.x, p.p.y, b.radius, p.axis.x, p.axis.y, kind as f32] {
+        for pose in &*poses {
+            for value in pose {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
@@ -319,35 +380,128 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{from_value, json};
 
-    #[test]
-    fn frame_revision_skips_unchanged_poses() {
-        let live = Live::start().unwrap();
-        let config = || SceneConfig {
-            entities: 100,
+    fn configure(live: &Live, entities: usize, reset: bool) {
+        live.configure(SceneConfig {
+            entities,
             workers: 1,
             running: false,
-            reset: true,
-        };
-        live.configure(config()).unwrap();
-        let check = |frame: Vec<u8>, poses, tick| {
-            assert_eq!(frame.len(), (FRAME_HEADER + poses * FRAME_STRIDE) * 4);
-            assert_eq!(f32::from_le_bytes(frame[8..12].try_into().unwrap()), 100.0);
-            assert_eq!(f32::from_le_bytes(frame[36..40].try_into().unwrap()), tick);
-            u32::from_le_bytes(frame[40..44].try_into().unwrap())
-        };
-        let initial = check(live.frame(100, None).unwrap(), 100, 0.0);
-        assert_eq!(
-            check(live.frame(100, Some(initial)).unwrap(), 0, 0.0),
-            initial
-        );
+            reset,
+        })
+        .unwrap();
+    }
+
+    fn word(packet: &[u8], index: usize) -> u32 {
+        u32::from_le_bytes(packet[index * 4..index * 4 + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn paused_scene_clears_contacts_on_resize_and_reset() {
+        let live = Live::start().unwrap();
+        configure(&live, STARTING_ENTITIES, true);
         live.single_step().unwrap();
-        let stepped = check(live.frame(100, Some(initial)).unwrap(), 100, 1.0);
-        assert_ne!(stepped, initial);
-        live.configure(config()).unwrap();
-        assert_ne!(
-            check(live.frame(100, Some(stepped)).unwrap(), 100, 0.0),
-            stepped
+        let contacts = f32::from_bits(word(&live.frame(0, None).unwrap(), 8));
+        assert!(contacts > 0.0);
+
+        configure(&live, STARTING_ENTITIES, false);
+        assert_eq!(
+            f32::from_bits(word(&live.frame(0, None).unwrap(), 8)),
+            contacts
         );
+
+        configure(&live, STARTING_ENTITIES + 1, false);
+        let resized = live.frame(0, None).unwrap();
+        assert_eq!(word(&resized, 8), 0);
+        assert_eq!(word(&resized, FRAME_TICK), 1);
+
+        live.single_step().unwrap();
+        assert!(f32::from_bits(word(&live.frame(0, None).unwrap(), 8)) > 0.0);
+        configure(&live, STARTING_ENTITIES + 1, true);
+        let reset = live.frame(0, None).unwrap();
+        assert_eq!(word(&reset, 8), 0);
+        assert_eq!(word(&reset, FRAME_TICK), 0);
+    }
+
+    #[test]
+    fn frame_preserves_large_ticks_and_wrap() {
+        let live = Live::start().unwrap();
+        configure(&live, 100, true);
+        for first in [1 << 24, u32::MAX] {
+            live.lock().unwrap().world.tick = first;
+            let packet = live.frame(0, None).unwrap();
+            assert_eq!(packet.len(), 48);
+            assert_eq!(word(&packet, FRAME_VERSION), INTEGER_TICK_VERSION);
+            assert_eq!(word(&packet, FRAME_TICK), first);
+            live.single_step().unwrap();
+            assert_eq!(
+                word(&live.frame(0, None).unwrap(), FRAME_TICK),
+                first.wrapping_add(1)
+            );
+        }
+    }
+
+    #[test]
+    fn current_revision_returns_only_metadata_until_next_step() {
+        let live = Live::start().unwrap();
+        configure(&live, 100, true);
+        let first = live.frame(10, None).unwrap();
+        let revision = word(&first, FRAME_REVISION);
+        let cached = live.frame(10, Some(revision)).unwrap();
+        assert_eq!(cached, first[..48]);
+        live.single_step().unwrap();
+        let fresh = live.frame(10, Some(revision)).unwrap();
+        assert_eq!(fresh.len(), first.len());
+        assert_ne!(word(&fresh, FRAME_REVISION), revision);
+    }
+
+    #[test]
+    fn frame_sampling_matches_pointer_sampling() {
+        let live = Live::start().unwrap();
+        configure(&live, 113, true);
+        let full = live.frame(usize::MAX, None).unwrap();
+        let (x, y, size) = (
+            f32::from_bits(word(&full, FRAME_HEADER)),
+            f32::from_bits(word(&full, FRAME_HEADER + 1)),
+            f32::from_bits(word(&full, 0)),
+        );
+        let point = |kind| {
+            from_value::<Pointer>(json!({
+                "kind": kind, "x": x / size, "y": y / size, "slop": 0.01, "limit": 7
+            }))
+            .unwrap()
+        };
+        live.pointer(point(0)).unwrap();
+        let selected = live.frame(7, None).unwrap();
+        assert_eq!(f32::from_bits(word(&selected, FRAME_HEADER + 5)), 3.0);
+        live.pointer(point(2)).unwrap();
+
+        for visible in [1, 7, 17, 112, 113] {
+            let packet = live.frame(visible, None).unwrap();
+            assert_eq!(packet.len(), (FRAME_HEADER + visible * FRAME_STRIDE) * 4);
+            for slot in 0..visible {
+                let index = slot * 113 / visible;
+                let offset = |slot| (FRAME_HEADER + slot * FRAME_STRIDE) * 4;
+                assert_eq!(
+                    &packet[offset(slot)..offset(slot + 1)],
+                    &full[offset(index)..offset(index + 1)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_deserialization_rejects_unknown_kinds() {
+        for (kind, allowed) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (3, false),
+            (99, false),
+            (-1, false),
+        ] {
+            let data = json!({"kind": kind, "x": 0.5, "y": 0.5, "slop": 0.01, "limit": 1});
+            assert_eq!(from_value::<Pointer>(data).is_ok(), allowed, "kind {kind}");
+        }
     }
 }

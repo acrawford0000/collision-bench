@@ -31,7 +31,7 @@ func (s *Service) Configure(config physics.SceneConfig) error { return s.live.Co
 
 func (s *Service) Step() { s.live.SingleStep() }
 
-func (s *Service) Pointer(event physics.Pointer) { s.live.Pointer(event) }
+func (s *Service) Pointer(event physics.Pointer) error { return s.live.Pointer(event) }
 
 func (s *Service) Run(config physics.Config) (physics.Result, error) {
 	return s.live.Benchmark(config)
@@ -54,8 +54,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid frame revision", http.StatusBadRequest)
 			return
 		}
-		revision := uint32(parsed)
-		after = &revision
+		after = new(uint32(parsed))
 	}
 	frame := s.live.Frame(limit, after)
 	w.Header().Set("Cache-Control", "no-store")

@@ -2,8 +2,9 @@
   import { onMount, tick } from 'svelte'
   import { connect } from './native'
   import type { Config, Info, Native, Pointer } from './native'
-  import { createRenderer, headerFloats, strideFloats } from './renderer'
+  import { createRenderer } from './renderer'
   import type { Renderer } from './renderer'
+  import { readFrame } from './frame'
   import { historyKey, labels, mergeRows, readRows, sameConfig, saveFile } from './history'
   import type { Row } from './history'
 
@@ -52,6 +53,7 @@
   let pointerQueue: Pointer[] = []
   let captured: number | undefined
   let latest: Float32Array | undefined
+  let latestTick: number | undefined
   let metadata: Float32Array | undefined
   let revision: number | undefined
   let sceneGeneration = 0
@@ -148,26 +150,22 @@
 
   async function pull(adapter: Native, limit: number) {
     const generation = sceneGeneration
+    const after = revision
     try {
-      const bytes = await adapter.frame(limit, revision)
+      const bytes = await adapter.frame(limit, after)
       if (generation !== sceneGeneration || disposed) return
-      const frame = new Float32Array(bytes)
-      const shown = frame[2]
-      const version = frame.length >= headerFloats ? new DataView(bytes).getUint32(10 * 4, true) : undefined
-      const hasPoses = frame.length > headerFloats
-      if (frame.length < headerFloats || !valid(shown, 0, limit) ||
-          (hasPoses ? !shown || frame.length !== headerFloats + shown * strideFloats : shown > 0 && version !== revision)) {
-        throw new Error('The native backend returned an invalid frame.')
-      }
+      const { values: frame, tick, revision: version, hasPoses } = readFrame(bytes, limit, after)
       metadata = frame
       if (!hasPoses) return
       const now = performance.now()
+      const advanced = latestTick !== undefined && tick !== latestTick && ((tick - latestTick) >>> 0) < 0x80000000
       const sameScene = latest && frame[0] === latest[0] && frame[1] === latest[1] &&
-        frame[2] === latest[2] && frame[9] > latest[9] && receivedAt > 0
+        frame[2] === latest[2] && advanced && receivedAt > 0
       const spacing = Math.max(1, Math.min(80, now - receivedAt))
       blendPeriod = sameScene ? (blendPeriod ? blendPeriod * 0.75 + spacing * 0.25 : spacing) : 0
       receivedAt = now
       latest = frame
+      latestTick = tick
       revision = version
       frameChanged = true
       snapshots++
@@ -203,6 +201,7 @@
     sceneGeneration++
     if (discard) {
       latest = metadata = undefined
+      latestTick = undefined
       revision = undefined
     }
     frameFailed = false

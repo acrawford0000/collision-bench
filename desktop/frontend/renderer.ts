@@ -1,5 +1,4 @@
-export const headerFloats = 12
-export const strideFloats = 6
+import { headerFloats, strideFloats } from './frame'
 
 const vertexSource = `#version 300 es
   layout(location=0) in vec2 aPosition;

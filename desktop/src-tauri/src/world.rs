@@ -413,3 +413,53 @@ fn bounce(mut p: f32, mut v: f32, lo: f32, hi: f32) -> (f32, f32) {
     }
     (p, v)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_retains_every_brute_force_contact() {
+        let mut world = World::new(150);
+        for step in 0..20 {
+            let mut expected = 0;
+            let poses = &world.current.poses;
+            for (i, (&a, &ab)) in poses.iter().zip(&world.bodies).enumerate() {
+                for (&b, &bb) in poses.iter().zip(&world.bodies).skip(i + 1) {
+                    let delta = a.p.sub(b.p);
+                    let radius = ab.radius + bb.radius;
+                    if delta.dot(delta) < radius * radius
+                        && ((ab.kind == 0 && bb.kind == 0) || collide(a, ab, b, bb).depth > 0.0)
+                    {
+                        expected += 2;
+                    }
+                }
+            }
+            world.build_grid();
+            let counts = world.step(None);
+            assert_eq!(counts.contacts, expected, "step {step}");
+        }
+    }
+
+    #[test]
+    fn parallel_steps_match_serial_counters_and_state() {
+        let (mut serial, mut parallel) = (World::new(4_096), World::new(4_096));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        for step in 0..70 {
+            serial.build_grid();
+            parallel.build_grid();
+            let a = serial.step(None);
+            let b = parallel.step(Some(&pool));
+            assert_eq!(a.contacts, b.contacts, "contacts at step {step}");
+            assert_eq!(a.candidates, b.candidates, "candidates at step {step}");
+            assert_eq!(
+                serial.fingerprint(),
+                parallel.fingerprint(),
+                "state at step {step}"
+            );
+        }
+    }
+}

@@ -3,6 +3,7 @@ package physics
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"sync"
@@ -10,10 +11,14 @@ import (
 )
 
 const (
-	StartingEntities = 4000
-	frameHeader      = 12
-	frameStride      = 6
-	maxVisible       = 20_000
+	StartingEntities          = 4000
+	frameHeader               = 12
+	frameStride               = 6
+	frameTick                 = 9
+	frameRevision             = 10
+	frameVersion              = 11
+	integerTickVersion uint32 = 1
+	maxVisible                = 20_000
 )
 
 type SceneConfig struct {
@@ -23,16 +28,26 @@ type SceneConfig struct {
 	Reset    bool `json:"reset"`
 }
 
+type PointerKind int
+
+const (
+	pointerDown PointerKind = iota
+	pointerMove
+	pointerUp
+)
+
 type Pointer struct {
-	Kind  int     `json:"kind"`
-	X     float32 `json:"x"`
-	Y     float32 `json:"y"`
-	Slop  float32 `json:"slop"`
-	Limit int     `json:"limit"`
+	Kind  PointerKind `json:"kind"`
+	X     float32     `json:"x"`
+	Y     float32     `json:"y"`
+	Slop  float32     `json:"slop"`
+	Limit int         `json:"limit"`
 }
 
 type Live struct {
 	mu          sync.Mutex
+	frameMu     sync.Mutex
+	framePoses  [][frameStride]float32
 	world       *world
 	resolver    *resolver
 	workers     int
@@ -124,8 +139,10 @@ func (l *Live) Configure(c SceneConfig) error {
 		l.resolver.close()
 		if c.Reset {
 			l.world = newWorld(c.Entities)
+			l.contacts = 0
 		} else if c.Entities != len(l.world.bodies) {
 			l.world.resize(c.Entities)
+			l.contacts = 0
 		}
 		l.resolver = makeResolver(l.world, workers)
 		l.workers = workers
@@ -176,27 +193,31 @@ func (l *Live) step() {
 	}
 }
 
-func (l *Live) Pointer(p Pointer) {
+func (l *Live) Pointer(p Pointer) error {
+	if p.Kind < pointerDown || p.Kind > pointerUp {
+		return fmt.Errorf("invalid pointer kind %d", p.Kind)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.bench {
-		return
+		return nil
 	}
 	w := l.world
 	target := vec{clamp(p.X, -0.1, 1.1) * w.size, clamp(p.Y, -0.1, 1.1) * w.size}
 	switch p.Kind {
-	case 0:
+	case pointerDown:
 		l.revision++
 		w.grab(target, clamp(p.Slop, 0, 0.035)*w.size, p.Limit)
-	case 1:
+	case pointerMove:
 		w.held.target = target
 		if !l.running && w.held.index >= 0 {
 			l.step()
 		}
-	case 2:
+	case pointerUp:
 		l.revision++
 		w.held.index = -1
 	}
+	return nil
 }
 
 func (w *world) grab(target vec, slop float32, limit int) {
@@ -250,34 +271,55 @@ func (w *world) applyDrag() {
 }
 
 func (l *Live) Frame(limit int, after *uint32) []byte {
+	limit = min(maxVisible, max(0, limit))
+	l.frameMu.Lock()
+	defer l.frameMu.Unlock()
+	l.framePoses = slices.Grow(l.framePoses[:0], limit)
+
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	w := l.world
 	n := len(w.bodies)
-	visible := min(n, maxVisible, max(0, limit))
-	poses := visible
-	if after != nil && *after == l.revision {
-		poses = 0
-	}
-	frame := make([]byte, (frameHeader+poses*frameStride)*4)
-	write := func(i int, v float32) { binary.LittleEndian.PutUint32(frame[i*4:], math.Float32bits(v)) }
+	visible := min(n, limit)
 	values := [...]float32{w.size, float32(n), float32(visible), float32(milliseconds(l.last)),
-		l.mean, l.p95, l.rate, float32(l.workers), float32(l.contacts), float32(w.tick)}
-	for i, value := range values {
-		write(i, value)
+		l.mean, l.p95, l.rate, float32(l.workers), float32(l.contacts)}
+	tick := w.tick
+	revision := l.revision
+	poses := l.framePoses
+	if visible != 0 && (after == nil || *after != revision) {
+		poses = poses[:visible]
+		// Advance by n / visible, carrying the remainder to match grab's sampling.
+		stride, remainder := n/visible, n%visible
+		index, carry := 0, 0
+		for slot := range poses {
+			p, b := w.current.poses[index], w.bodies[index]
+			kind := b.kind
+			if index == w.held.index {
+				kind += 3
+			}
+			poses[slot] = [frameStride]float32{p.p.x, p.p.y, b.radius, p.axis.x, p.axis.y, float32(kind)}
+			index += stride
+			carry += remainder
+			if carry >= visible {
+				index++
+				carry -= visible
+			}
+		}
 	}
-	binary.LittleEndian.PutUint32(frame[10*4:], l.revision)
-	for slot := range poses {
-		i := slot * n / visible
-		p, b := w.current.poses[i], w.bodies[i]
-		kind := b.kind
-		if i == w.held.index {
-			kind += 3
+	l.mu.Unlock()
+
+	frame := make([]byte, (frameHeader+len(poses)*frameStride)*4)
+	for i, value := range values {
+		binary.LittleEndian.PutUint32(frame[i*4:], math.Float32bits(value))
+	}
+	binary.LittleEndian.PutUint32(frame[frameTick*4:], tick)
+	binary.LittleEndian.PutUint32(frame[frameRevision*4:], revision)
+	binary.LittleEndian.PutUint32(frame[frameVersion*4:], integerTickVersion)
+	tail := frame[frameHeader*4:]
+	for _, pose := range poses {
+		for component, value := range pose {
+			binary.LittleEndian.PutUint32(tail[component*4:], math.Float32bits(value))
 		}
-		start := frameHeader + slot*frameStride
-		for component, value := range [...]float32{p.p.x, p.p.y, b.radius, p.axis.x, p.axis.y, float32(kind)} {
-			write(start+component, value)
-		}
+		tail = tail[frameStride*4:]
 	}
 	return frame
 }

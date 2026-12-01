@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "collision-bench-tauri"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "rayon",
  "serde",
